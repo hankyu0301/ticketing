@@ -24,6 +24,9 @@ import java.util.Optional;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.BDDMockito.given;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.verify;
 
@@ -93,5 +96,39 @@ class AsyncPaymentProcessorTest {
         assertThat(paymentCaptor.getValue().getStatus()).isEqualTo(Payment.PaymentStatus.COMPLETED);
         assertThat(reservationCaptor.getValue().getStatus()).isEqualTo(Reservation.ReservationStatus.CONFIRMED);
         assertThat(seatCaptor.getValue().getStatus()).isEqualTo(Seat.SeatStatus.SOLD_OUT);
+    }
+
+    @Test
+    @DisplayName("결제 재시도 후 이전 시도의 메시지가 도착해도 현재 결제를 변경하지 않는다")
+    void ignoresOlderAttempt() {
+        Payment payment = Payment.create(10L, 1L, BigDecimal.valueOf(15000));
+        String oldAttempt = payment.getAttemptId();
+        payment.fail();
+        payment.resetPending();
+
+        assertThat(payment.getAttemptId()).isNotEqualTo(oldAttempt);
+        assertMessageIgnored(payment, oldAttempt);
+        assertThat(payment.getStatus()).isEqualTo(Payment.PaymentStatus.PENDING);
+    }
+
+    @Test
+    @DisplayName("처리가 끝난 결제 메시지를 다시 받아도 예약과 좌석을 갱신하지 않는다")
+    void ignoresCompletedAttempt() {
+        Payment payment = Payment.create(10L, 1L, BigDecimal.valueOf(15000));
+        payment.complete(LocalDateTime.now());
+
+        assertMessageIgnored(payment, payment.getAttemptId());
+        assertThat(payment.getStatus()).isEqualTo(Payment.PaymentStatus.COMPLETED);
+    }
+
+    private void assertMessageIgnored(Payment payment, String attemptId) {
+        given(paymentMapper.findById(100L)).willReturn(Optional.of(payment));
+        given(paymentMapper.findByIdForUpdate(100L)).willReturn(Optional.of(payment));
+
+        assertThat(asyncPaymentProcessor.complete(100L, attemptId)).isSameAs(payment);
+
+        verify(paymentMapper, never()).update(any());
+        verify(reservationMapper, never()).update(any());
+        verifyNoInteractions(seatMapper, eventPublisher);
     }
 }
