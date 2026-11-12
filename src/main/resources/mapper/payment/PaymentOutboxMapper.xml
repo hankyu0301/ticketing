@@ -31,7 +31,7 @@
     </select>
 
     <update id="tryClaim" timeout="5">
-        UPDATE payment_outbox
+        UPDATE payment_outbox FORCE INDEX (PRIMARY)
         SET status = 'PROCESSING', claim_token = #{claimToken},
             locked_until = TIMESTAMPADD(MICROSECOND, #{leaseMicros}, CURRENT_TIMESTAMP(6)),
             attempt_count = attempt_count + 1, updated_at = CURRENT_TIMESTAMP(6)
