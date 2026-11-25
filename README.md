@@ -1,19 +1,16 @@
 # Ticketing — 대기열 기반 콘서트 예매 시스템
 
-예매 오픈 시점의 요청을 Redis 대기열로 제어하고, 좌석 선점부터 예약·결제·만료 복구까지 구현한 백엔드 프로젝트입니다.
-부하 테스트로 좌석 선점 경쟁과 서버 병목을 분석하고, 결제 요청이 유실되지 않도록 Transactional Outbox를 적용했습니다.
+Redis 대기열로 예매 요청을 조절하고, 좌석 선점부터 결제와 미결제 예약 만료까지 처리합니다. 부하 테스트로 예약 지연의 원인을 분석하고, 비동기 결제에 Transactional Outbox를 적용했습니다.
 
 ## 핵심 구현
 
-| 주제 | 구현 내용 |
+| 영역 | 구현 내용 |
 | --- | --- |
-| 대기열 | Redis Sorted Set과 Lua 스크립트로 waiting/active 상태를 관리하고, active 사용자만 예약 진입 허용 |
-| 좌석 정합성 | Redisson 분산락 경로에서 DB 조건부 갱신으로 예약 가능한 좌석만 선점. 비관적 락 전략도 비교 가능 |
-| 빠른 실패 | 이미 선점된 좌석은 Redis 예약 불가 캐시로 걸러내고, 락 획득 대기 시간을 제한 |
-| 결제·만료 복구 | 동기 결제 및 RabbitMQ 비동기 결제 지원. 예약 만료 시 미결제 예약과 좌석 복구 |
-| 결제 이벤트 전달 | 결제와 발행 요청을 같은 트랜잭션에 저장하고, 발행 실패 시 재시도. 동일 결제 시도의 중복 처리 방지 |
-| Outbox 선점 경합 | 실행 계획과 InnoDB 잠금 대기를 대조해 데드락 원인을 찾고, 선점 UPDATE의 검색 경로를 기본 키로 변경 |
-| 인프라·배포 | 로컬 MariaDB/MaxScale·Redis Sentinel HA 구성과 GitHub Actions·Nginx 기반 로컬 Blue/Green 배포 구성 |
+| 대기열 | Redis Sorted Set과 Lua로 회차별 대기 순서와 입장 권한 관리 |
+| 좌석 선점 | Redis 예약 불가 캐시, Redisson 분산락, MariaDB 조건부 갱신 |
+| 결제·만료 | 동기 결제와 RabbitMQ 비동기 결제 지원, 미결제 예약 만료 시 좌석 해제 |
+| 결제 이벤트 | Outbox 발행 재시도와 결제 시도 ID를 이용한 중복 처리 방지 |
+| 인프라 | MariaDB·MaxScale, Redis Sentinel, GitHub Actions와 Nginx 기반 Blue/Green 배포 |
 
 ## 검증 결과
 
@@ -21,9 +18,7 @@
 | --- | --- | --- |
 | 좌석 경합 응답 지연 | 동일 좌석에 300명 요청, 예약 불가 캐시·락 대기 시간 조정 | 예약 응답 p95 **2,053ms → 637ms**, 약 **69% 감소** |
 | 중복 예약 방어 | 인기 좌석 500석에 2분간 18,000건 요청 | 예약 성공 **500건**, 중복 예약 **0건** |
-| 결제 Outbox 선점 | 발행 대기 이벤트 1건에 워커 8개가 동시에 선점 시도, 변경 전후 각 10회 | 누적 데드락 **25건 → 0건**. 변경 후 10회 모두 워커 1개만 선점하고 나머지는 정상 종료 |
-
-Outbox 수치는 `ticketing-lab`에서 MariaDB 10.6.24로 측정한 결과입니다. [실험 조건과 재현 방법](./docs/testing/payment-outbox-claim-review.md)
+| Outbox 선점 경합 | 이벤트 1건에 워커 8개, 변경 전후 각 10회 | 선점 UPDATE에 기본 키 인덱스 지정 후 누적 데드락 **25건 → 0건** |
 
 ## 기술 스택
 
@@ -49,41 +44,57 @@ flowchart LR
 
 요청 경로는 [대기열 API](./src/main/java/com/ticketing/api/queue/controller/QueueController.java) · [예약 API](./src/main/java/com/ticketing/api/reservation/controller/ReservationController.java) · [결제 API](./src/main/java/com/ticketing/api/payment/controller/PaymentController.java)에서 확인할 수 있습니다.
 
-## 비동기 결제 흐름
+## 좌석 예약 구조
 
-결제 저장 직후 서버가 멈춰도 발행할 메시지가 DB에 남도록 결제와 Outbox 이벤트를 한 트랜잭션으로 저장합니다.
+Redis에서 이미 선점된 좌석을 걸러내고, Redisson 분산락으로 같은 좌석에 대한 요청을 한 번에 하나씩 처리합니다.
 
 ```mermaid
 flowchart TD
-    A["비동기 결제 요청"] --> B["결제와 Outbox 이벤트 저장"]
-    B -->|커밋| C["HTTP 202 접수 완료"]
-    B -->|커밋 후| D["워커가 이벤트 선점"]
-    D --> E["RabbitMQ 발행"]
-    E -->|ACK · 반송 없음| F["발행 완료 기록"]
-    E -->|실패 · 횟수 남음| G["재시도 대기"]
-    E -->|실패 · 한도 도달| K["자동 재시도 중단"]
-    G -->|재시도 시각 도달| D
-    E -->|메시지 전달| H["소비자가 결제 시도 ID와 상태 확인"]
-    H -->|현재 시도 · 결제 대기| I["예약과 좌석 검증 후 결제 처리"]
-    H -->|이전 시도 또는 이미 처리됨| J["무시"]
+    A["회차별 입장 권한 확인"] -->|통과| B{"Redis에 예약 불가 표시가 있나?"}
+    B -->|있음| C["400 · 예약 불가"]
+    B -->|없음| D{"Redisson 좌석 락 획득"}
+    D -->|200ms 내 획득 실패| E["429 · 재시도 안내"]
+    D -->|획득| F{"MariaDB 좌석 조건부 갱신"}
+    F -->|0건| G["롤백 후 락 해제 · 예약 거절"]
+    F -->|1건| H["예약 저장 후 커밋"]
+    H --> I["락 해제 후 Redis에 예약 불가 표시"]
 ```
 
-워커는 DB 트랜잭션을 끝낸 뒤 RabbitMQ에 메시지를 보냅니다. 발행 후 DB에 결과를 기록하지 못하면 같은 메시지가 다시 전달될 수 있습니다. 소비자는 결제 시도 ID와 상태를 확인해 중복 처리를 막습니다. [재시도 정책과 장애 복구 절차](./docs/architecture/payment-outbox.md)
+**최종 선점 여부는 MariaDB에서 결정합니다.** 해당 회차의 좌석이 `AVAILABLE`이고 공연 시작 전일 때만 선점합니다. 예약 저장에 실패하면 같은 트랜잭션에서 좌석 변경도 롤백합니다.
+
+## 비동기 결제 흐름
+
+결제와 Outbox 이벤트를 한 트랜잭션에 저장합니다. 커밋 후 워커가 메시지를 발행하므로 요청을 처리한 서버가 중단돼도 발행할 내역이 남습니다.
+
+```mermaid
+flowchart TD
+    A["비동기 결제 요청"] --> B["결제와 Outbox 저장"]
+    B -->|커밋| C["HTTP 202 · 접수 완료"]
+    B -->|커밋 후| D["워커가 이벤트 선점"]
+    D --> E["RabbitMQ 발행"]
+    E -->|재시도 가능| F["재시도 대기"]
+    F -->|재시도 시각 도달| D
+    E -->|실패 한도 도달| I["발행 보류"]
+    E -->|메시지 전달| G["소비자가 결제 시도 ID와 상태 확인"]
+    G -->|현재 시도 · 결제 대기| H["예약과 좌석 검증 후 결제 처리"]
+```
+
+발행 결과를 DB에 기록하지 못하면 같은 메시지가 재전달될 수 있습니다. 소비자는 이미 처리한 결제와 이전 결제 시도의 메시지를 무시합니다.
 
 ## 기술 문서
 
-### 핵심 문제 해결
-
 | 주제 | 상세 문서 |
 | --- | --- |
-| 좌석 정합성 | [Redisson 분산락과 DB 조건부 갱신으로 좌석 중복 예약 방어하기](./docs/architecture/seat-consistency.md) |
-| 병목 분석 | [예약 부하테스트로 Tomcat·Hikari 병목 분석하기](./docs/performance/reservation-baseline.md) |
-| 좌석 경합 | [좌석 경합을 분석하고 빠른 실패로 예약 지연 줄이기](./docs/performance/reservation-fast-fail.md) |
-| 비동기 결제 | [결제 Outbox를 코드로 옮기기 — 트랜잭션, 선점 토큰, 재발행 설계](https://velog.io/@finebears/결제-Outbox를-코드로-옮기기-트랜잭션-선점-토큰-재발행-설계) |
-| 데드락 해결 | [ID로 한 건을 UPDATE하는데 왜 교착이 났을까? — Outbox 선점 SQL 분석](https://velog.io/@finebears/ID로-한-건을-UPDATE하는데-왜-교착이-났을까-Outbox-선점-SQL-분석) |
-| 배포·롤백 | [GitHub Actions와 Nginx로 로컬 자동 배포·롤백 구성하기](./docs/operations/deployment.md) |
+| 좌석 정합성 | [분산락과 DB 조건부 갱신](./docs/architecture/seat-consistency.md) |
+| 예약 처리량 | [Tomcat·HikariCP 병목 분석](./docs/performance/reservation-baseline.md) |
+| 좌석 경합 | [예약 불가 캐시와 락 대기 시간 비교](./docs/performance/reservation-fast-fail.md) |
+| 비동기 결제 | [Outbox 설계와 장애 복구](./docs/architecture/payment-outbox.md) · [BLOG](https://velog.io/@finebears/결제-Outbox를-코드로-옮기기-트랜잭션-선점-토큰-재발행-설계) |
+| Outbox 데드락 | [선점 SQL 분석과 재현 절차](./docs/testing/payment-outbox-claim-review.md) · [BLOG](https://velog.io/@finebears/ID로-한-건을-UPDATE하는데-왜-교착이-났을까-Outbox-선점-SQL-분석) |
+| 배포·롤백 | [GitHub Actions와 Nginx 구성](./docs/operations/deployment.md) |
+| 부하 테스트 | [k6 실행 가이드](./loadtest/README.md) |
 
-### 관련 개념과 HA 구성
+<details>
+<summary>관련 개념과 고가용성 구성</summary>
 
 | 주제                | 상세 문서 |
 |-------------------| --- |
@@ -93,20 +104,12 @@ flowchart TD
 | Redis HA          | [Redis를 3대로 늘리면 예약 서비스의 장애도 해결될까](https://velog.io/@finebears/Redis%EB%A5%BC-3%EB%8C%80%EB%A1%9C-%EB%8A%98%EB%A6%AC%EB%A9%B4-%EC%98%88%EC%95%BD-%EC%84%9C%EB%B9%84%EC%8A%A4%EC%9D%98-%EC%9E%A5%EC%95%A0%EB%8F%84-%ED%95%B4%EA%B2%B0%EB%90%A0%EA%B9%8C) |
 | 트랜잭션 이벤트          | [publishEvent() 이후 @TransactionalEventListener(AFTER_COMMIT)는 실제로 언제 실행될까](https://velog.io/@finebears/publishEvent-%EC%9D%B4%ED%9B%84-TransactionalEventListenerAFTERCOMMIT%EB%8A%94-%EC%8B%A4%EC%A0%9C%EB%A1%9C-%EC%96%B8%EC%A0%9C-%EC%8B%A4%ED%96%89%EB%90%A0%EA%B9%8C)<br/>[@TransactionalEventListener(AFTER_COMMIT)만으로 메시지 정합성을 보장할 수 있을까](https://velog.io/@finebears/TransactionalEventListenerAFTERCOMMIT%EB%A7%8C%EC%9C%BC%EB%A1%9C-%EB%A9%94%EC%8B%9C%EC%A7%80-%EC%A0%95%ED%95%A9%EC%84%B1%EC%9D%84-%EB%B3%B4%EC%9E%A5%ED%95%A0-%EC%88%98-%EC%9E%88%EC%9D%84%EA%B9%8C) |
 
+</details>
+
 ## 로컬 실행
 
-새 DB는 Compose가 초기화합니다. **기존 DB 볼륨을 사용하는 경우** 먼저 [결제 스키마 전환 절차](./docs/architecture/payment-outbox.md#기존-db-전환)를 확인하세요. 기존 큐 메시지는 새 이벤트 형식과 호환되지 않습니다.
-
-저장소 루트에서 실행합니다.
+저장소 루트에서 다음 명령을 실행합니다.
 
 ```bash
 docker compose up -d --build
-```
-
-### 결제 테스트
-
-Java 17과 Docker가 필요합니다. 일반 테스트에서는 자동 발행을 끄고 테스트가 직접 발행과 소비를 제어합니다.
-
-```bash
-./gradlew test --tests '*Payment*' --tests '*ReservationExpirationServiceIntegrationTest'
 ```

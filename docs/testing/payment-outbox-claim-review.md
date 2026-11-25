@@ -30,7 +30,7 @@
 - `READ COMMITTED`로 변경하면 다른 읽기 연산의 동작도 달라진다.
 - 데드락 재시도만 적용하면 잠금 순환의 원인이 남는다.
 
-이 대안들은 설계 단계에서 비교했다. 실제로 전후 시험을 수행한 변경은 PRIMARY 힌트다.
+실험에서는 선점 UPDATE의 인덱스 힌트만 변경했다.
 
 ## 원본 실험 결과
 
@@ -45,26 +45,14 @@
 | READY 1,000건에서 서로 다른 ID 선점 | 10회 통과 | 10회 통과 |
 | 별도 관측 시험의 실제 검색 인덱스 | idx_payment_outbox_ready | PRIMARY |
 
-수정 전에도 한 워커만 선점했다. 개선한 것은 다른 워커가 예외 없이 경쟁에서 빠져나오는 과정이다. 이 결과로 결제 실패율, 발행 처리량이나 다른 환경에서의 데드락 발생률을 추정할 수 없다. MariaDB 버전이나 쿼리를 변경하면 실행 계획과 경합 시험을 다시 확인한다.
+같은 이벤트에 대한 선점은 변경 전후 모두 한 워커만 성공했다. 변경 후에는 나머지 워커도 데드락 예외 없이 종료했다. 검증 범위는 표에 기재한 선점 경합 조건으로 한정한다.
 
 ## 재현
 
-Java 17과 Docker가 필요하다. [통합 테스트](../../src/test/java/com/ticketing/application/payment/outbox/PaymentOutboxIntegrationTest.java)는 제품 Mapper와 실제 MariaDB를 사용한다. 진단 시험은 일반 회귀 실행 시 비활성화된다.
+Java 17과 Docker가 필요하다. [통합 테스트](../../src/test/java/com/ticketing/application/payment/outbox/PaymentOutboxIntegrationTest.java)는 애플리케이션의 Mapper로 MariaDB에서 선점 경합을 재현한다. 진단 테스트는 아래 명령으로 활성화한다.
 
 ```bash
-OUTBOX_CLAIM_DIAGNOSTICS=true ./gradlew test --rerun-tasks --tests '*PaymentOutboxIntegrationTest'
+OUTBOX_CLAIM_DIAGNOSTICS=true bash ./gradlew test --rerun-tasks --tests '*PaymentOutboxIntegrationTest'
 ```
 
-PowerShell에서는 다음 명령을 사용한다.
-
-```powershell
-$previous = $env:OUTBOX_CLAIM_DIAGNOSTICS
-try {
-    $env:OUTBOX_CLAIM_DIAGNOSTICS = 'true'
-    .\gradlew.bat test --rerun-tasks --tests '*PaymentOutboxIntegrationTest'
-} finally {
-    $env:OUTBOX_CLAIM_DIAGNOSTICS = $previous
-}
-```
-
-테스트 결과는 `build/reports/tests/test/index.html`에, 잠금과 실행 계획 기록은 `build/outbox-claim-review/` 아래에 남는다. 현재 코드는 수정 후 경로를 검증한다. 이전 경로를 비교하려면 별도 실험용 복사본에서 힌트만 제거하고 반복 시험을 실행한다. 수정 후 실행 계획을 검사하는 관측 시험은 힌트를 제거하면 실패할 수 있다.
+테스트 결과는 `build/reports/tests/test/index.html`, 잠금과 실행 계획 기록은 `build/outbox-claim-review/`에서 확인한다. 변경 전과 비교할 때는 별도 복사본에서 힌트만 제거해 반복 시험을 실행한다. 관측 시험은 수정 후 실행 계획인 `PRIMARY`를 검사한다.
